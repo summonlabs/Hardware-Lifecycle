@@ -45,23 +45,6 @@ int g_sequence = 0;
   return location;
 }
 
-/// One evidence reference per required kind; an empty requirement still needs
-/// one reference of any kind, because every externally meaningful change binds
-/// to the evidence it was planned against.
-[[nodiscard]] std::vector<EvidenceKind> required_kinds(EvidenceMask required) {
-  std::vector<EvidenceKind> kinds;
-  for (std::size_t index = 1; index <= kEvidenceKindCount; ++index) {
-    const EvidenceKind kind = static_cast<EvidenceKind>(index);
-    if (required.intersects(evidence_bit(kind))) {
-      kinds.push_back(kind);
-    }
-  }
-  if (kinds.empty()) {
-    kinds.push_back(EvidenceKind::ServiceRecord);
-  }
-  return kinds;
-}
-
 [[nodiscard]] Provenance provenance_of(const std::string& plan, AuthorityMask authority,
                                        const std::vector<EvidenceKind>& kinds) {
   Provenance provenance;

@@ -27,7 +27,12 @@
 #include <string>
 #include <string_view>
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
 #include "hardware_lifecycle/hardware_lifecycle.hpp"
 
@@ -165,7 +170,12 @@ class StageObserver final : public hw::CommitObserver {
     std::cout.flush();
     // A real termination at a real durable step: no unwinding, no orderly
     // shutdown, no lock release by this process.
+#if defined(_WIN32)
     TerminateProcess(GetCurrentProcess(), 3);
+#else
+    // The kernel ends the process here, as TerminateProcess does.
+    ::kill(::getpid(), SIGKILL);
+#endif
   }
 
  private:

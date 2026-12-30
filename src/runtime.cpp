@@ -84,12 +84,12 @@ struct Runtime::Impl {
 
   /// Applications of a record from an ephemeral runtime, kept so that an
   /// ephemeral session can still export a reimportable document.
-  [[nodiscard]] std::vector<ExportedRecord> exported_events() const {
+  [[nodiscard]] Result<std::vector<ExportedRecord>> exported_events() const {
     std::vector<ExportedRecord> events;
     if (store.has_value()) {
       const Result<std::vector<JournalRecord>> records = store->read_records();
       if (!records.has_value()) {
-        return events;
+        return records.error();
       }
       events.reserve(records.value().size());
       for (const JournalRecord& record : records.value()) {
@@ -125,6 +125,13 @@ struct Runtime::Impl {
     const Result<std::vector<std::uint8_t>> encoded = detail::encode_payload(payload);
     if (!encoded.has_value()) {
       return encoded.error();
+    }
+    // What the next open could not decode is refused before it is published: a
+    // record that cannot be read again would make the whole store unreadable.
+    const Result<detail::RecordPayload> readable =
+        detail::decode_payload(detail::record_kind_of(payload), encoded.value());
+    if (!readable.has_value()) {
+      return readable.error();
     }
     if (store.has_value()) {
       const Result<CommitOutcome> outcome =
@@ -1011,13 +1018,25 @@ Result<Digest> Runtime::verify() const {
 Snapshot Runtime::snapshot(const ExportOptions& options) const {
   std::vector<ExportedRecord> events;
   if (options.include_events) {
-    events = impl_->exported_events();
+    // A log that cannot be read leaves the snapshot without events, and the
+    // snapshot says so: it is not importable. export_document reports the error.
+    events = impl_->exported_events().value_or(std::vector<ExportedRecord>());
   }
   return snapshot_of(impl_->registry, events, impl_->registry.control_epoch(), impl_->recovery.incarnation, options);
 }
 
 Result<std::string> Runtime::export_document(const ExportOptions& options) const {
-  return to_json(snapshot(options), options);
+  std::vector<ExportedRecord> events;
+  if (options.include_events) {
+    Result<std::vector<ExportedRecord>> log = impl_->exported_events();
+    if (!log.has_value()) {
+      return log.error();
+    }
+    events = std::move(log.value());
+  }
+  return to_json(
+      snapshot_of(impl_->registry, events, impl_->registry.control_epoch(), impl_->recovery.incarnation, options),
+      options);
 }
 
 Result<SnapshotDiff> Runtime::diff_against(const Snapshot& other) const {
@@ -1086,6 +1105,18 @@ Result<void> Runtime::Impl::apply_import_events(Registry& state, const Snapshot&
           .with("event_sequence", std::to_string(event.sequence.value()))
           .with("expected", std::to_string(expected.value().value()));
     }
+    // The clock moves by one step for each record. The commit path insists on it,
+    // so the dry run has to as well, or a refusal would come after records had
+    // been published.
+    const Result<LogicalTime> expected_time = state.logical_time().next();
+    if (!expected_time.has_value()) {
+      return expected_time.error();
+    }
+    if (!(event.logical_time == expected_time.value())) {
+      return Error::make(ErrorCode::IntegrityFailure, "the event log skips or repeats a logical time")
+          .with("event_logical_time", std::to_string(event.logical_time.value()))
+          .with("expected", std::to_string(expected_time.value().value()));
+    }
     if (publish_events) {
       // The candidate is only advanced for records that were actually
       // published, so a failure leaves it holding exactly the published prefix.
@@ -1118,13 +1149,15 @@ Result<void> Runtime::Impl::verify_imported_state(const Registry& state, const S
   if (snapshot_value.header.object_count != state.object_count()) {
     return Error::make(ErrorCode::IntegrityFailure, "the declared object count does not match the replayed state");
   }
-  if (snapshot_value.header.history_entry_count != state.history_entry_count()) {
+  // Apart from the objects every view may be left out of a document. A view that
+  // is there has to describe the replayed state completely.
+  if (!snapshot_value.history.empty() && snapshot_value.header.history_entry_count != state.history_entry_count()) {
     return Error::make(ErrorCode::IntegrityFailure, "the declared history count does not match the replayed state");
   }
-  if (snapshot_value.header.lineage_link_count != state.lineage().size()) {
+  if (!snapshot_value.lineage.empty() && snapshot_value.header.lineage_link_count != state.lineage().size()) {
     return Error::make(ErrorCode::IntegrityFailure, "the declared lineage count does not match the replayed state");
   }
-  if (snapshot_value.header.applied_plan_count != state.plan_count()) {
+  if (!snapshot_value.plans.empty() && snapshot_value.header.applied_plan_count != state.plan_count()) {
     return Error::make(ErrorCode::IntegrityFailure, "the declared plan count does not match the replayed state");
   }
   for (const HardwareObject& declared : snapshot_value.objects) {
@@ -1149,6 +1182,19 @@ Result<void> Runtime::Impl::verify_imported_state(const Registry& state, const S
       return Error::make(ErrorCode::IntegrityFailure, "the document declares a location the event log does not reproduce")
           .with("key", to_string(declared.key));
     }
+  }
+  // Everything else the views say, field by field: the same capture of the
+  // replayed state must have the same digest.
+  ExportOptions carried;
+  carried.include_events = false;
+  carried.include_history = !snapshot_value.history.empty();
+  carried.include_lineage = !snapshot_value.lineage.empty();
+  carried.include_plans = !snapshot_value.plans.empty();
+  carried.include_health = !snapshot_value.health.empty();
+  const Snapshot replayed = snapshot_of(state, {}, ControlEpoch(), IncarnationId(), carried);
+  if (!(compute_snapshot_state_digest(replayed) == compute_snapshot_state_digest(snapshot_value))) {
+    return Error::make(ErrorCode::IntegrityFailure,
+                       "the views of the document do not describe the state its event log reproduces");
   }
   return state.verify_invariants();
 }

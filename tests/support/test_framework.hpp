@@ -149,7 +149,7 @@ struct Registrar {
 };
 
 /// Runs every registered case whose "suite.name" contains the filter.
-/// Args: --filter <substring> | --list | --verbose.
+/// Args: --filter <substring> | --case <name> | --list | --verbose.
 [[nodiscard]] int run_all(int argc, char** argv);
 
 /// Paths supplied on the command line by the test runner:

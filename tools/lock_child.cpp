@@ -19,7 +19,12 @@
 #include <string>
 #include <string_view>
 
+#if defined(_WIN32)
 #include <windows.h>
+#else
+#include <csignal>
+#include <unistd.h>
+#endif
 
 #include "hardware_lifecycle/hardware_lifecycle.hpp"
 
@@ -69,9 +74,17 @@ int main(int argc, char** argv) {
 
   // The lock is held for as long as this process lives: the loop below never
   // returns, so the runtime is never destroyed and nothing is released here.
+#if defined(_WIN32)
   std::cout << "ready " << GetCurrentProcessId() << '\n';
+#else
+  std::cout << "ready " << ::getpid() << '\n';
+#endif
   std::cout.flush();
   for (;;) {
+#if defined(_WIN32)
     Sleep(1000);
+#else
+    ::sleep(1);
+#endif
   }
 }

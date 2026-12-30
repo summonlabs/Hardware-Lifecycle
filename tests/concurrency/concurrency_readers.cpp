@@ -345,8 +345,6 @@ HL_TEST(concurrency_readers, writer_and_four_readers) {
   // while a reader is inside an observation, and no reader is ever starved
   // because the work per generation is bounded. Synchronisation is by these
   // counters alone - there is no sleep and no timeout.
-  std::atomic<std::size_t> generation{1};
-  std::atomic<bool> stop{false};
   std::vector<std::atomic<std::size_t>> arrived(generation_count);
   for (std::atomic<std::size_t>& counter : arrived) {
     counter.store(0, std::memory_order_relaxed);

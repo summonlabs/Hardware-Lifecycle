@@ -296,7 +296,7 @@ Result<WallClock> WallClock::parse(std::string_view text) {
     if (text.size() - (kBaseBytes + 1) > kMaxFractionDigits) {
       return reject("wall clock fraction must carry at most nine digits");
     }
-    for (std::size_t index = kBaseBytes + 1; index + 1 < text.size(); ++index) {
+    for (std::size_t index = kBaseBytes; index + 1 < text.size(); ++index) {
       if (!is_ascii_digit(text[index])) {
         return reject("wall clock fraction must be decimal digits");
       }

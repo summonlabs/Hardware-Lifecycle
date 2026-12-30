@@ -131,7 +131,8 @@ an authority mask cannot be passed where an evidence mask is expected.
 * **LifecycleGeneration** advances by exactly one for each state-changing
   history entry, and does not move for a gate decision.
 * **Revision** advances by exactly one for every durable mutation of the object,
-  including a gate decision.
+  including a gate decision. A replacement link is a fact of its own about two
+  objects and moves the revision of neither.
 * **ControlEpoch** identifies the writer session. Every open by a writer
   publishes a new manifest with the next epoch, after the state it fences is
   already durable. A request that binds to an older epoch is refused with
@@ -394,8 +395,8 @@ the benchmark all build in each configuration.
 
 ### Tests
 
-126 cases across seven suites, all passing in Release, Debug and the shared
-configuration:
+126 cases across seven suites, and 25 more in the six contract programs described
+below, all passing in Release, Debug and the shared configuration:
 
     Release   9/9 tests passed, 0 failed  (10.80 s total)
     Debug     7/7 tests passed, 0 failed  (92.17 s total)
@@ -410,6 +411,12 @@ configuration:
 | `hl_adversarial_tests` | 14 | hostile identifiers, absurd counters, evidence bounds, mask attacks, successor attacks, identity fencing, a sixteen cycle open and close loop, read only refusal of every mutation, twelve document attacks refused with their exact codes and no durable trace, and JSON layer attacks. |
 | `hl_concurrency_tests` | 2 | one writer and four readers over a durable store, where every reader observes every published generation and no generation is published while a reader is inside one, and twelve threads on one shared runtime agreeing on one digest and one byte-identical document. |
 | `hl_cli_tests` | 7 | the command line contract driven as a real program: exit codes, receipts, bindings, rejections, the JSON rendering, export, import, diff, verify and recover. |
+
+Six further programs, `test_contract_authority`, `_documents`, `_readers`,
+`_store`, `_lineage` and `_tool`, hold 25 cases for promises an earlier build
+broke: values the next open could not decode, documents that contradict their own
+event log, readers beside a writer that keeps publishing, stores that are refused,
+links in a preflight and in a comparison, and command lines that are repeated.
 
 ### Proofs that need a second process, a real file or an installed tree
 
@@ -479,15 +486,13 @@ Durable completed commits against a real store:
   cooling unit in any test, and none of the results above say anything about
   real hardware. Location, model, firmware generation and site are references
   the caller supplies, and that is what the tests exercise.
-* **No second compiler was exercised.** The build rules for GCC and Clang are
-  present and use the same per-target policy, but no GCC or Clang toolchain
-  existed on the validating host, so no such build is claimed.
-* **The POSIX branch of the platform layer was not compiled.** It is written
-  (open, fcntl, flock, fsync, rename, ftruncate) and reviewed, but only the
-  Windows path was exercised, because the validating host is Windows.
-* **No sanitizer run is claimed.** `HL_SANITIZERS` is provided and applies
-  `/fsanitize=address` on MSVC and `-fsanitize=address,undefined` elsewhere, but
-  the results above come from ordinary Release, Debug and shared builds.
+* **The POSIX branch of the platform layer was not run.** It is written (open,
+  fcntl, flock, fsync, rename, ftruncate), reviewed and compiled for Linux, but
+  only the Windows path was exercised, because the validating host is Windows. On
+  that host GCC and Clang build the project and pass the whole suite as well.
+* **Only AddressSanitizer was run.** `HL_SANITIZERS` applies
+  `/fsanitize=address` on MSVC, where the whole suite passes without a report, and
+  `-fsanitize=address,undefined` elsewhere, which was not run.
 
 ## License
 

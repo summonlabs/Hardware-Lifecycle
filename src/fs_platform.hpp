@@ -54,6 +54,12 @@ namespace hardware_lifecycle::detail {
 /// never truncated.
 [[nodiscard]] HARDWARE_LIFECYCLE_API Result<std::vector<std::uint8_t>> read_file(const std::filesystem::path& path, std::uint64_t max_bytes);
 
+/// Reads exactly size bytes from offset. The file may be longer, and may grow
+/// while it is read: that is what a reader of an append only file needs. A file
+/// that ends earlier is an IntegrityFailure.
+[[nodiscard]] HARDWARE_LIFECYCLE_API Result<std::vector<std::uint8_t>> read_file_range(
+    const std::filesystem::path& path, std::uint64_t offset, std::size_t size);
+
 /// Writes to a temporary sibling, flushes it, then atomically replaces the
 /// target. With durable set the temporary is flushed to the device before the
 /// replace and the replace itself is write through. The temporary is removed on

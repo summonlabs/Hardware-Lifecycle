@@ -192,9 +192,14 @@ endif()
 # Tools, examples, tests and benchmarks
 # ---------------------------------------------------------------------------
 
-if(HL_BUILD_TOOLS)
+# The tests drive the command line tool, so they need it even when it is not to be
+# installed.
+if(HL_BUILD_TOOLS OR HL_BUILD_TESTS)
   hl_add_executable(hwlifecycle tools/hwlifecycle.cpp)
   target_link_libraries(hwlifecycle PRIVATE HardwareLifecycle::hardware_lifecycle)
+  if(WIN32)
+    target_link_libraries(hwlifecycle PRIVATE shell32)
+  endif()
   # The command line tool renders --json output with the project's own strict
   # codec, which is an internal header and is not installed.
   target_include_directories(hwlifecycle PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -223,6 +228,7 @@ endif()
 
 if(HL_BUILD_TESTS)
   enable_testing()
+  find_package(Threads REQUIRED)
   add_subdirectory(tests)
 endif()
 

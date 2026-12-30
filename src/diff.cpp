@@ -141,13 +141,21 @@ template <class Counter>
   return value;
 }
 
+/// A replacement link changes neither the state nor the revision of the two
+/// objects it joins, so it is compared on its own.
+[[nodiscard]] bool lineage_matches(const HardwareObject& left, const HardwareObject& right) {
+  return left.predecessor == right.predecessor && left.successor == right.successor &&
+         left.replacement_generation == right.replacement_generation;
+}
+
 /// The fields that make two objects the same object as far as a state diff is
 /// concerned. The state digest covers everything; this list is what a change is
 /// classified by.
 [[nodiscard]] bool states_match(const HardwareObject& left, const HardwareObject& right) {
   return left.state == right.state && left.revision == right.revision &&
          left.lifecycle_generation == right.lifecycle_generation && left.eligibility_gate == right.eligibility_gate &&
-         left.location == right.location && left.model == right.model && left.kind == right.kind;
+         left.location == right.location && left.model == right.model && left.kind == right.kind &&
+         lineage_matches(left, right);
 }
 
 [[nodiscard]] ObjectChangeKind classify(const HardwareObject& left, const HardwareObject& right) {
@@ -156,6 +164,9 @@ template <class Counter>
   }
   if (left.eligibility_gate != right.eligibility_gate) {
     return ObjectChangeKind::GateChanged;
+  }
+  if (!lineage_matches(left, right)) {
+    return ObjectChangeKind::LineageChanged;
   }
   return ObjectChangeKind::MetadataChanged;
 }

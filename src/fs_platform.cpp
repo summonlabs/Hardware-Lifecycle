@@ -443,10 +443,27 @@ class SearchGuard {
 /// the guarantee true against a link swapped in after a separate query.
 [[nodiscard]] Result<HandleGuard> open_regular_file(const std::filesystem::path& path, DWORD access, DWORD share,
                                                     std::string_view operation) {
-  HandleGuard handle(CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-  if (!handle.valid()) {
-    return win32_failure(ErrorCode::IoFailure, GetLastError(), operation);
+  // While a file is being replaced, or while another program looks at it without
+  // sharing it, it cannot be opened. That passes, so it is waited for as long as
+  // a replacement waits for a reader. A directory refuses for good.
+  constexpr int kOpenAttempts = 200;
+  HandleGuard handle;
+  for (int attempt = 1;; ++attempt) {
+    handle = HandleGuard(CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (handle.valid()) {
+      break;
+    }
+    const DWORD code = GetLastError();
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    const bool directory =
+        attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const bool passes =
+        code == ERROR_SHARING_VIOLATION || (code == ERROR_ACCESS_DENIED && !directory);
+    if (!passes || attempt == kOpenAttempts) {
+      return win32_failure(ErrorCode::IoFailure, code, operation);
+    }
+    Sleep(1);
   }
   BY_HANDLE_FILE_INFORMATION information{};
   if (!GetFileInformationByHandle(handle.get(), &information)) {
@@ -459,7 +476,7 @@ class SearchGuard {
   if ((information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
     return fail(ErrorCode::UnsupportedOperation, std::string(operation) + " requires a regular file");
   }
-  return std::move(handle);
+  return handle;
 }
 
 [[nodiscard]] Result<std::uint64_t> handle_size(HANDLE handle, std::string_view operation) {
@@ -999,10 +1016,10 @@ Result<void> AppendFile::flush_to_device() {
   return ok();
 }
 
-Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, std::size_t count) const {
-  const Impl* impl = impl_.get();
-  if (impl == nullptr || impl->handle == INVALID_HANDLE_VALUE) {
-    return fail(ErrorCode::StoreClosed, "the append handle is not open");
+Result<std::vector<std::uint8_t>> read_file_range(const std::filesystem::path& path, std::uint64_t offset,
+                                                  std::size_t count) {
+  if (path.empty()) {
+    return fail(ErrorCode::MalformedRequest, "read_file_range requires a non-empty path");
   }
   if (offset > static_cast<std::uint64_t>(std::numeric_limits<LONGLONG>::max())) {
     return fail(ErrorCode::LimitExceeded, "the requested offset is outside the file offset range")
@@ -1015,13 +1032,13 @@ Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, s
   }
   // A separate read only handle: the append handle holds no read access and the
   // read must not disturb the append position.
-  Result<HandleGuard> handle = open_regular_file(impl->path, GENERIC_READ,
+  Result<HandleGuard> handle = open_regular_file(path, GENERIC_READ,
                                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                                 "AppendFile::read_range");
+                                                 "read_file_range");
   if (!handle) {
     return handle.error();
   }
-  const Result<std::uint64_t> total = handle_size(handle.value().get(), "AppendFile::read_range");
+  const Result<std::uint64_t> total = handle_size(handle.value().get(), "read_file_range");
   if (!total) {
     return total.error();
   }
@@ -1038,11 +1055,19 @@ Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, s
   }
   std::vector<std::uint8_t> content(count);
   const Result<void> read =
-      read_exact(handle.value().get(), std::span<std::uint8_t>(content), "AppendFile::read_range");
+      read_exact(handle.value().get(), std::span<std::uint8_t>(content), "read_file_range");
   if (!read) {
     return read.error();
   }
   return content;
+}
+
+Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, std::size_t count) const {
+  const Impl* impl = impl_.get();
+  if (impl == nullptr || impl->handle == INVALID_HANDLE_VALUE) {
+    return fail(ErrorCode::StoreClosed, "the append handle is not open");
+  }
+  return read_file_range(impl->path, offset, count);
 }
 
 Result<std::uint64_t> AppendFile::size() const {
@@ -1400,7 +1425,7 @@ class FdGuard {
   if (!S_ISREG(status.st_mode)) {
     return fail(ErrorCode::UnsupportedOperation, std::string(operation) + " requires a regular file");
   }
-  return std::move(descriptor);
+  return descriptor;
 }
 
 [[nodiscard]] Result<std::uint64_t> descriptor_size(int descriptor, std::string_view operation) {
@@ -1609,7 +1634,7 @@ Result<std::vector<std::string>> list_directory(const std::filesystem::path& pat
   // The directory is classified exactly as is_directory classifies it, so the
   // two answers can never disagree. A directory reached through a symbolic link
   // is listed, which is what the Windows attributes report as well.
-  const Result<bool> directory = is_directory(path);
+  const Result<bool> directory = detail::is_directory(path);
   if (!directory) {
     return directory.error();
   }
@@ -1845,21 +1870,21 @@ Result<void> AppendFile::flush_to_device() {
   return ok();
 }
 
-Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, std::size_t count) const {
-  const Impl* impl = impl_.get();
-  if (impl == nullptr || impl->descriptor < 0) {
-    return fail(ErrorCode::StoreClosed, "the append handle is not open");
+Result<std::vector<std::uint8_t>> read_file_range(const std::filesystem::path& path, std::uint64_t offset,
+                                                  std::size_t count) {
+  if (path.empty()) {
+    return fail(ErrorCode::MalformedRequest, "read_file_range requires a non-empty path");
   }
   if (offset > std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(count)) {
     return fail(ErrorCode::LimitExceeded, "the requested range overflows the file offset range")
         .with("offset", std::to_string(offset))
         .with("size_bytes", std::to_string(count));
   }
-  Result<FdGuard> descriptor = open_regular_file(impl->path, O_RDONLY, "AppendFile::read_range");
+  Result<FdGuard> descriptor = open_regular_file(path, O_RDONLY, "read_file_range");
   if (!descriptor) {
     return descriptor.error();
   }
-  const Result<std::uint64_t> total = descriptor_size(descriptor.value().get(), "AppendFile::read_range");
+  const Result<std::uint64_t> total = descriptor_size(descriptor.value().get(), "read_file_range");
   if (!total) {
     return total.error();
   }
@@ -1871,11 +1896,19 @@ Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, s
   }
   std::vector<std::uint8_t> content(count);
   const Result<void> read =
-      read_exact_at(descriptor.value().get(), offset, std::span<std::uint8_t>(content), "AppendFile::read_range");
+      read_exact_at(descriptor.value().get(), offset, std::span<std::uint8_t>(content), "read_file_range");
   if (!read) {
     return read.error();
   }
   return content;
+}
+
+Result<std::vector<std::uint8_t>> AppendFile::read_range(std::uint64_t offset, std::size_t count) const {
+  const Impl* impl = impl_.get();
+  if (impl == nullptr || impl->descriptor < 0) {
+    return fail(ErrorCode::StoreClosed, "the append handle is not open");
+  }
+  return read_file_range(impl->path, offset, count);
 }
 
 Result<std::uint64_t> AppendFile::size() const {

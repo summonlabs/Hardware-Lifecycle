@@ -228,62 +228,53 @@ Result<void> validate_replacement_pair(const ObjectKey& predecessor, const Objec
   return ok();
 }
 
-Result<void> LineageGraph::add(const ReplacementRecord& record) {
+Result<void> LineageGraph::check_link(const ObjectKey& predecessor, const ObjectKey& successor) const {
   // Checks run in a fixed order so that a link violating several rules always
   // reports the same primary error.
-  if (record.predecessor == record.successor) {
+  if (predecessor == successor) {
     return Error::make(ErrorCode::SelfReplacement, "an object cannot be its own successor")
-        .with("key", to_string(record.successor));
+        .with("key", to_string(successor));
   }
-  const Result<void> pair = validate_replacement_pair(record.predecessor, record.successor);
+  const Result<void> pair = validate_replacement_pair(predecessor, successor);
   if (!pair.has_value()) {
     return pair.error();
   }
-  // A stored link is only meaningful when it is bound by a real digest; the zero
-  // digest means "not computed" and is never accepted in its place.
-  if (record.link_digest.is_zero()) {
-    return Error::make(ErrorCode::IntegrityFailure, "replacement link carries no link digest")
-        .with("field", "link_digest")
-        .with("predecessor", to_string(record.predecessor))
-        .with("successor", to_string(record.successor));
-  }
-
-  const ReplacementRecord* const existing_successor = successor_of(record.predecessor);
+  const ReplacementRecord* const existing_successor = successor_of(predecessor);
 
   // Relinking an object to the successor it already has is a duplicate, not a
   // new fact.
-  if (existing_successor != nullptr && existing_successor->successor == record.successor) {
+  if (existing_successor != nullptr && existing_successor->successor == successor) {
     return Error::make(ErrorCode::ObjectExists, "predecessor already has this successor")
-        .with("predecessor", to_string(record.predecessor))
+        .with("predecessor", to_string(predecessor))
         .with("successor", to_string(existing_successor->successor));
   }
   // The successor already follows the predecessor. The link would give the
   // predecessor two paths to the same object, so the structure would stop being
   // a set of chains, and a walk that followed it would never be well defined.
-  if (reaches_forward(by_predecessor_, record.predecessor, record.successor)) {
+  if (reaches_forward(by_predecessor_, predecessor, successor)) {
     return Error::make(ErrorCode::LineageCycle,
                        "successor already follows the predecessor in the lineage")
-        .with("predecessor", to_string(record.predecessor))
-        .with("successor", to_string(record.successor));
+        .with("predecessor", to_string(predecessor))
+        .with("successor", to_string(successor));
   }
   // The predecessor already follows the successor: the link would close a cycle.
-  if (reaches_forward(by_predecessor_, record.successor, record.predecessor)) {
+  if (reaches_forward(by_predecessor_, successor, predecessor)) {
     return Error::make(ErrorCode::LineageCycle, "link would close a replacement cycle")
-        .with("predecessor", to_string(record.predecessor))
-        .with("successor", to_string(record.successor));
+        .with("predecessor", to_string(predecessor))
+        .with("successor", to_string(successor));
   }
   // One successor per object.
   if (existing_successor != nullptr) {
     return Error::make(ErrorCode::ObjectExists, "predecessor already has a successor")
-        .with("predecessor", to_string(record.predecessor))
+        .with("predecessor", to_string(predecessor))
         .with("successor", to_string(existing_successor->successor));
   }
   // One predecessor per object: identities are never merged and a successor
   // never has two origins.
-  const auto existing_predecessor = predecessor_of_.find(record.successor);
+  const auto existing_predecessor = predecessor_of_.find(successor);
   if (existing_predecessor != predecessor_of_.end()) {
     return Error::make(ErrorCode::ObjectExists, "successor already has a predecessor")
-        .with("successor", to_string(record.successor))
+        .with("successor", to_string(successor))
         .with("predecessor", to_string(existing_predecessor->second));
   }
 
@@ -291,14 +282,31 @@ Result<void> LineageGraph::add(const ReplacementRecord& record) {
   // itself, and everything below the successor. A chain deeper than the limit is
   // refused rather than truncated, because a bounded walk could no longer reach
   // the whole of it.
-  const std::size_t links_above = backward_link_count(predecessor_of_, record.predecessor);
-  const std::size_t links_below = forward_link_count(by_predecessor_, record.successor);
+  const std::size_t links_above = backward_link_count(predecessor_of_, predecessor);
+  const std::size_t links_below = forward_link_count(by_predecessor_, successor);
   const Result<void> depth =
       limits::check_limit("lineage depth", links_above + 1u + links_below, limits::kMaxLineageDepth);
   if (!depth.has_value()) {
     Error exceeded = depth.error();
-    return exceeded.with("predecessor", to_string(record.predecessor))
+    return exceeded.with("predecessor", to_string(predecessor))
+        .with("successor", to_string(successor));
+  }
+  return ok();
+}
+
+Result<void> LineageGraph::add(const ReplacementRecord& record) {
+  // A stored link is only meaningful when it is bound by a real digest; the zero
+  // digest means "not computed" and is never accepted in its place.
+  if (validate_replacement_pair(record.predecessor, record.successor).has_value() && record.link_digest.is_zero()) {
+    return Error::make(ErrorCode::IntegrityFailure, "replacement link carries no link digest")
+        .with("field", "link_digest")
+        .with("predecessor", to_string(record.predecessor))
         .with("successor", to_string(record.successor));
+  }
+
+  const Result<void> allowed = check_link(record.predecessor, record.successor);
+  if (!allowed.has_value()) {
+    return allowed.error();
   }
 
   // The two maps only mean anything together, so they are updated together.

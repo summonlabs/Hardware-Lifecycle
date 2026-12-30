@@ -1590,7 +1590,12 @@ Result<std::string> to_json(const Snapshot& snapshot, const ExportOptions& optio
   document.emplace("lineage", std::move(lineage));
   document.emplace("plans", std::move(plans));
   document.emplace("health", std::move(health));
-  return detail::write_json(document, options.pretty);
+  std::string text = detail::write_json(document, options.pretty);
+  const Result<void> bound = limits::check_limit("document", text.size(), limits::kMaxExportBytes);
+  if (!bound.has_value()) {
+    return bound.error();
+  }
+  return text;
 }
 
 // ---------------------------------------------------------------------------

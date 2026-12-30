@@ -399,9 +399,9 @@ Result<std::vector<std::uint8_t>> Store::Impl::read_prefix(const detail::Manifes
     return bytes;
   }
 
-  // Read only: no handle is held open, so the file is read whole and the
-  // published prefix is taken from its front. A longer file holds unpublished
-  // bytes, which this mode reports and never truncates.
+  // Read only: no handle is held open, and exactly the published prefix is read.
+  // The journal is append only, so the prefix stays valid while a writer appends
+  // behind it.
   const Result<bool> exists = detail::path_exists(paths.journal);
   if (!exists.has_value()) {
     return exists.error();
@@ -418,28 +418,12 @@ Result<std::vector<std::uint8_t>> Store::Impl::read_prefix(const detail::Manifes
   if (!size.has_value()) {
     return size.error();
   }
-  if (size.value() > limits::kMaxSegmentBytes) {
-    return Error::make(ErrorCode::LimitExceeded, "the journal file is above the segment maximum")
-        .with("journal", render_path(paths.journal))
-        .with("bytes", std::to_string(size.value()))
-        .with("maximum", std::to_string(limits::kMaxSegmentBytes));
-  }
   if (size.value() < segment_bytes) {
     return Error::make(ErrorCode::StoreCorrupt, "the journal is shorter than the published prefix")
         .with("journal bytes", std::to_string(size.value()))
         .with("published prefix", std::to_string(segment_bytes));
   }
-  const Result<std::vector<std::uint8_t>> all = detail::read_file(paths.journal, size.value());
-  if (!all.has_value()) {
-    return all.error();
-  }
-  if (all.value().size() < segment_bytes) {
-    return Error::make(ErrorCode::StoreCorrupt, "the journal is shorter than the published prefix")
-        .with("journal bytes", std::to_string(all.value().size()))
-        .with("published prefix", std::to_string(segment_bytes));
-  }
-  return std::vector<std::uint8_t>(all.value().begin(),
-                                   all.value().begin() + static_cast<std::ptrdiff_t>(segment_bytes));
+  return detail::read_file_range(paths.journal, 0, static_cast<std::size_t>(segment_bytes));
 }
 
 Result<void> Store::Impl::check_writer_generation(const detail::ManifestData& on_disk) const {
@@ -485,13 +469,8 @@ Result<void> Store::Impl::fence_advance() {
 Result<void> Store::Impl::open_read_only() {
   const Result<detail::ManifestData> on_disk = read_manifest(paths.manifest, ErrorCode::StoreUninitialized);
   if (!on_disk.has_value()) {
-    const ErrorCode code = on_disk.error().code;
-    if (code == ErrorCode::StoreUninitialized || code == ErrorCode::IoFailure ||
-        code == ErrorCode::PermissionDenied) {
-      return Error::make(ErrorCode::StoreUninitialized, "the store manifest is missing or unreadable")
-          .with("manifest", render_path(paths.manifest))
-          .with("cause", std::string(to_string(code)));
-    }
+    // A manifest that cannot be read is not a missing one: only the second is an
+    // uninitialised store.
     return on_disk.error();
   }
   if (on_disk.value().segment_bytes > limits::kMaxSegmentBytes) {
@@ -585,8 +564,6 @@ Result<void> Store::Impl::recover() {
   }
   journal = std::move(opened.value());
 
-  // A stale partial append is dropped before anything else looks at the file,
-  // so it can never be mistaken for a published record by a later read.
   const Result<std::uint64_t> handle_bytes = journal.size();
   if (!handle_bytes.has_value()) {
     return handle_bytes.error();
@@ -597,13 +574,6 @@ Result<void> Store::Impl::recover() {
         .with("published prefix", std::to_string(on_disk.value().segment_bytes));
   }
   const std::uint64_t discarded = handle_bytes.value() - on_disk.value().segment_bytes;
-  if (discarded > 0) {
-    const Result<void> truncated = journal.truncate_to(on_disk.value().segment_bytes);
-    if (!truncated.has_value()) {
-      return truncated.error();
-    }
-  }
-
   const Result<std::vector<std::uint8_t>> bytes = read_prefix(on_disk.value());
   if (!bytes.has_value()) {
     return bytes.error();
@@ -613,6 +583,13 @@ Result<void> Store::Impl::recover() {
     return records.error();
   }
 
+  // Only now is the tail dropped: a store that is refused is left as it was.
+  if (discarded > 0) {
+    const Result<void> truncated = journal.truncate_to(on_disk.value().segment_bytes);
+    if (!truncated.has_value()) {
+      return truncated.error();
+    }
+  }
   running = Sha256();
   running.update(bytes.value().data(), bytes.value().size());
   adopt(on_disk.value());
@@ -764,7 +741,11 @@ Result<Store> Store::open(const StoreOptions& options) {
       return Error::make(ErrorCode::StoreUninitialized, "the store root does not exist")
           .with("root", render_path(impl->root));
     }
-  } else {
+  } else if (!root_exists.value()) {
+    if (options.mode == StoreMode::OpenExisting) {
+      return Error::make(ErrorCode::StoreUninitialized, "the store root does not exist")
+          .with("root", render_path(impl->root));
+    }
     const Result<void> created = detail::ensure_directory(impl->root);
     if (!created.has_value()) {
       return created.error();
@@ -955,8 +936,18 @@ Result<CommitOutcome> Store::commit(RecordKind kind, std::vector<std::uint8_t> p
   {
     const Result<void> written = impl_->publish(next);
     if (!written.has_value()) {
-      rollback();
-      return written.error();
+      // The manifest on disk decides what was published. When it already is the
+      // new one the commit stands, and its record must not be taken away; when
+      // it cannot be read nothing may be changed any more.
+      const Result<detail::ManifestData> on_disk = read_manifest(impl_->paths.manifest, ErrorCode::StoreCorrupt);
+      if (!on_disk.has_value()) {
+        static_cast<void>(close());
+        return written.error();
+      }
+      if (!same_manifest(on_disk.value(), next)) {
+        rollback();
+        return written.error();
+      }
     }
   }
   notify_stage(impl_->observer, CommitStage::AfterPublish, sequence);
@@ -980,6 +971,15 @@ Result<std::vector<JournalRecord>> Store::read_records() const {
   if (impl_ == nullptr || impl_->closed) {
     return Error::make(ErrorCode::StoreClosed, "the store is closed");
   }
+  if (!impl_->writable) {
+    // The generation this store opened, which its recovery report describes. A
+    // writer may have published newer ones since.
+    const Result<std::vector<std::uint8_t>> opened = impl_->read_prefix(impl_->published);
+    if (!opened.has_value()) {
+      return opened.error();
+    }
+    return verify_prefix(impl_->published, opened.value());
+  }
   const Result<detail::ManifestData> on_disk = read_manifest(impl_->paths.manifest, ErrorCode::StoreCorrupt);
   if (!on_disk.has_value()) {
     return on_disk.error();
@@ -1002,6 +1002,21 @@ Result<Digest> Store::verify() const {
   const Result<detail::ManifestData> on_disk = read_manifest(impl_->paths.manifest, ErrorCode::StoreCorrupt);
   if (!on_disk.has_value()) {
     return on_disk.error();
+  }
+  if (!impl_->writable) {
+    // Newer generations extend the one this store opened, so that one is still
+    // there to verify. An older manifest means that the store was put back.
+    if (on_disk.value().commit_sequence < impl_->published.commit_sequence) {
+      return Error::make(ErrorCode::StoreCorrupt, "the manifest on disk is older than the generation that was opened")
+          .with("manifest", render_path(impl_->paths.manifest))
+          .with("opened", std::to_string(impl_->published.commit_sequence))
+          .with("found", std::to_string(on_disk.value().commit_sequence));
+    }
+    const Result<std::vector<JournalRecord>> opened = read_records();
+    if (!opened.has_value()) {
+      return opened.error();
+    }
+    return impl_->published.log_digest;
   }
   const Result<void> generation = impl_->check_writer_generation(on_disk.value());
   if (!generation.has_value()) {

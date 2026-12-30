@@ -54,6 +54,10 @@ class HARDWARE_LIFECYCLE_API LineageGraph {
   /// would close a cycle.
   [[nodiscard]] Result<void> add(const ReplacementRecord& record);
 
+  /// Whether add() would accept a link between these two objects, with the same
+  /// answer, and without changing anything.
+  [[nodiscard]] Result<void> check_link(const ObjectKey& predecessor, const ObjectKey& successor) const;
+
   [[nodiscard]] const ReplacementRecord* successor_of(const ObjectKey& key) const;
   [[nodiscard]] const ReplacementRecord* predecessor_of(const ObjectKey& key) const;
 

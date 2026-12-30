@@ -245,6 +245,9 @@ Result<void> validate_transition_shape(const TransitionRequest& request) {
       !enum_in_range(raw(request.target_state), static_cast<std::uint8_t>(kLifecycleStateCount))) {
     log.report(ErrorCode::MalformedRequest, "the request names a lifecycle state that does not exist");
   }
+  if (!enum_in_range(static_cast<std::uint8_t>(request.reason), static_cast<std::uint8_t>(kTransitionReasonCount))) {
+    log.report(ErrorCode::MalformedRequest, "the request names a reason that does not exist");
+  }
   if (request.reason == TransitionReason::Unset) {
     log.report(ErrorCode::MalformedRequest, "every transition request must carry a reason", "reason", "unset");
   }
@@ -279,8 +282,9 @@ Result<ValidatedCreate> validate_create(const Registry& registry, const CreateRe
   if (!request.key.asset.valid() || !request.key.hardware_generation.valid()) {
     log.report(ErrorCode::MalformedRequest, "the request names an incomplete object key", "key", key_text(request.key));
   }
-  if (request.kind == HardwareKind::Unknown) {
-    log.report(ErrorCode::MalformedRequest, "an object must be registered with a hardware kind", "kind", "unknown");
+  if (request.kind == HardwareKind::Unknown || request.kind > HardwareKind::Other) {
+    log.report(ErrorCode::MalformedRequest, "an object must be registered with a hardware kind", "kind",
+               std::string(to_string(request.kind)));
   }
   if (!request.model.valid()) {
     log.report(ErrorCode::MalformedRequest, "an object must be registered with a model", "model", "missing");
@@ -571,6 +575,12 @@ Result<ValidatedLink> validate_replacement(const Registry& registry, const Repla
                "the successor must already be installed or further along before it may replace anything",
                "successor_state", std::string(to_string(successor->state)));
   }
+  // Cycles and the depth bound are judged here as well, so that a preflight and
+  // the link itself give the same answer.
+  const Result<void> lineage = registry.lineage().check_link(predecessor->key, successor->key);
+  if (!lineage.has_value()) {
+    log.report(lineage.error().code, lineage.error().message);
+  }
   if (predecessor->successor.has_value()) {
     log.report(ErrorCode::ObjectExists, "this object already has a successor");
   }
@@ -606,7 +616,7 @@ Result<ValidatedGate> validate_gate(const Registry& registry, const EligibilityG
   if (!request.key.asset.valid() || !request.key.hardware_generation.valid()) {
     log.report(ErrorCode::MalformedRequest, "the request names an incomplete object key");
   }
-  if (request.gate == EligibilityGate::Unknown) {
+  if (request.gate != EligibilityGate::Open && request.gate != EligibilityGate::Closed) {
     log.report(ErrorCode::MalformedRequest,
                "an eligibility decision is open or closed; unknown is the absence of a decision and cannot be set",
                "gate", "unknown");
@@ -680,6 +690,10 @@ Result<void> validate_observation(const Registry& registry, const HealthObservat
   }
   if (!(request.observation.key == request.key)) {
     log.report(ErrorCode::MalformedRequest, "the observation must be about the object the request names");
+  }
+  if (request.observation.health > HealthStatus::Failed || request.observation.readiness > ReadinessStatus::NotReady ||
+      request.observation.availability > AvailabilityStatus::Unavailable) {
+    log.report(ErrorCode::MalformedRequest, "the observation carries a status that does not exist");
   }
   if (!is_valid_evidence_source(request.observation.source)) {
     log.report(ErrorCode::MalformedRequest, "an observation must name the system it came from", "source",

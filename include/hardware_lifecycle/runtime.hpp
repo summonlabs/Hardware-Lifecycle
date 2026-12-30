@@ -67,7 +67,7 @@ struct OpenOptions {
   bool create_if_missing = true;
   /// Optional crash consistency seam. Must outlive the runtime.
   const CommitObserver* observer = nullptr;
-  RegistryLimits registry_limits;
+  RegistryLimits registry_limits{};
   std::uint64_t health_freshness_window = kDefaultHealthFreshnessWindow;
 };
 

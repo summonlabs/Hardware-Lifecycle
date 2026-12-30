@@ -927,6 +927,15 @@ Result<void> apply_payload(Registry& registry, const RecordPayload& payload, Com
   if (const auto* registered = std::get_if<ObjectRegisteredRecord>(&payload)) {
     HardwareObject object = registered->object;
     object.authority = AuthorityState::Recovered;
+    // Registration is limited to what validate_create admits, whoever wrote the
+    // record: every later fact has a record of its own.
+    if ((object.state != LifecycleState::Ordered && object.state != LifecycleState::Staged) ||
+        object.eligibility_gate != EligibilityGate::Unknown || object.predecessor.has_value() ||
+        object.successor.has_value() || object.replacement_generation.valid()) {
+      return Error::make(ErrorCode::IntegrityFailure, "record registers an object with facts only the table establishes")
+          .with("asset", object.key.asset.value())
+          .with("state", std::string(to_string(object.state)));
+    }
     if (registry.contains(object.key)) {
       return Error::make(ErrorCode::ObjectExists, "record registers an object that already exists")
           .with("asset", object.key.asset.value());
@@ -963,6 +972,23 @@ Result<void> apply_payload(Registry& registry, const RecordPayload& payload, Com
         object->eligibility_gate != applied->gate_before) {
       return Error::make(ErrorCode::IntegrityFailure,
                          "record does not continue from the state the log has replayed to")
+          .with("asset", applied->key.asset.value());
+    }
+    // The table is the only source of legal edges, for a replayed record as for
+    // a request.
+    const TransitionRule* rule = find_rule(applied->from, applied->to);
+    if (rule == nullptr || !reason_allowed(rule->allowed_reasons, applied->reason)) {
+      return Error::make(ErrorCode::IntegrityFailure, "record applies a transition the table does not have")
+          .with("asset", applied->key.asset.value())
+          .with("from", std::string(to_string(applied->from)))
+          .with("to", std::string(to_string(applied->to)));
+    }
+    const bool closes = rule->eligibility_effect == EligibilityEffect::Suspend ||
+                        rule->eligibility_effect == EligibilityEffect::Terminate;
+    const bool enters_service = occupies_service_scope(rule->to) && !occupies_service_scope(rule->from);
+    if (applied->gate_after != (closes ? EligibilityGate::Closed : applied->gate_before) ||
+        (enters_service && applied->gate_before != EligibilityGate::Open)) {
+      return Error::make(ErrorCode::IntegrityFailure, "record moves the service gate in a way no transition may")
           .with("asset", applied->key.asset.value());
     }
     HistoryEntry entry;

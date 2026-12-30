@@ -12,7 +12,7 @@
 
 add_library(hl_test_support STATIC support/test_framework.cpp support/process.cpp)
 target_include_directories(hl_test_support PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/support")
-target_link_libraries(hl_test_support PUBLIC HardwareLifecycle::hardware_lifecycle)
+target_link_libraries(hl_test_support PUBLIC HardwareLifecycle::hardware_lifecycle Threads::Threads)
 hl_configure_target(hl_test_support)
 
 function(hl_add_test_suite suite_name)
@@ -59,6 +59,23 @@ hl_add_test_suite(hl_adversarial_tests
 hl_add_test_suite(hl_concurrency_tests concurrency/concurrency_readers.cpp)
 
 hl_add_test_suite(hl_cli_tests cli/cli_end_to_end.cpp)
+
+# One program for each promise of the README. Every case works in a folder of
+# its own.
+foreach(subject IN ITEMS authority documents readers store lineage tool)
+  set(contract test_contract_${subject})
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/${contract}.cpp")
+    continue()
+  endif()
+  hl_add_test_suite(${contract} contract/${contract}.cpp)
+  target_compile_definitions(${contract} PRIVATE HL_CONTRACT_CLI="$<TARGET_FILE:hwlifecycle>")
+  add_dependencies(${contract} hwlifecycle hl_lock_child hl_crash_child)
+  if(BUILD_SHARED_LIBS AND subject STREQUAL "documents")
+    # The record codec is internal and not exported; the case that writes records
+    # by hand brings its own copy.
+    target_sources(${contract} PRIVATE "${CMAKE_SOURCE_DIR}/src/serialization.cpp")
+  endif()
+endforeach()
 
 # Installed-artifact and downstream-consumer proofs need an install prefix, so
 # they are enabled explicitly by the validation procedure that performs the

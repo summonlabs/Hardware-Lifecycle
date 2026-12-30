@@ -41,6 +41,7 @@ constexpr const char* kStageNames[] = {"BeforeAppend", "AfterAppend",   "AfterFl
     case CommitStage::BeforePublish:
       return kStageNames[4];
     case CommitStage::AfterPublish:
+    case CommitStage::AfterFencePublish:
       return kStageNames[5];
   }
   return kStageNames[0];

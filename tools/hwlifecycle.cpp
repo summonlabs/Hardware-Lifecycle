@@ -35,6 +35,18 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <shellapi.h>
+#endif
+
 #include "hardware_lifecycle/hardware_lifecycle.hpp"
 #include "json.hpp"
 
@@ -505,7 +517,9 @@ struct Arguments {
         return usage_error("unknown option " + token);
       }
       if (spec->takes_value) {
-        if (index + 1 >= argc) {
+        // An option is never the value of the one before it: a forgotten value
+        // would otherwise take the next option away, --read-only for example.
+        if (index + 1 >= argc || std::string_view(argv[index + 1]).substr(0, 2) == "--") {
           return usage_error("option " + token + " requires a value");
         }
         ++index;
@@ -1017,6 +1031,11 @@ struct TransitionPlan {
 // Store access
 // ---------------------------------------------------------------------------
 
+/// The path a UTF-8 argument names.
+[[nodiscard]] std::filesystem::path path_of(const std::string& text) {
+  return std::filesystem::path(std::u8string(text.begin(), text.end()));
+}
+
 enum class Access { Query, Writer };
 
 [[nodiscard]] hw::Result<hw::Runtime> open_runtime(const Arguments& args, Access access) {
@@ -1027,10 +1046,10 @@ enum class Access { Query, Writer };
   // --read-only asks the same of a mutating command, which the runtime then
   // refuses with read_only_authority.
   if (access == Access::Query || args.read_only) {
-    return hw::Runtime::open_read_only(std::filesystem::path(args.store));
+    return hw::Runtime::open_read_only(path_of(args.store));
   }
   hw::OpenOptions options;
-  options.root = std::filesystem::path(args.store);
+  options.root = path_of(args.store);
   options.read_only = false;
   options.create_if_missing = true;
   return hw::Runtime::open(options);
@@ -1063,7 +1082,7 @@ enum class Access { Query, Writer };
 
 [[nodiscard]] hw::Result<std::string> read_text_file(const std::string& path) {
   std::error_code size_error;
-  const std::uintmax_t size = std::filesystem::file_size(std::filesystem::path(path), size_error);
+  const std::uintmax_t size = std::filesystem::file_size(path_of(path), size_error);
   if (size_error) {
     return hw::Error::make(hw::ErrorCode::IoFailure, "the file could not be read")
         .with("path", path)
@@ -1075,7 +1094,7 @@ enum class Access { Query, Writer };
         .with("bytes", std::to_string(size))
         .with("maximum", std::to_string(hw::limits::kMaxExportBytes));
   }
-  std::ifstream stream(std::filesystem::path(path), std::ios::binary);
+  std::ifstream stream(path_of(path), std::ios::binary);
   if (!stream.is_open()) {
     return hw::Error::make(hw::ErrorCode::IoFailure, "the file could not be opened").with("path", path);
   }
@@ -1092,7 +1111,7 @@ enum class Access { Query, Writer };
 }
 
 [[nodiscard]] hw::Result<void> write_text_file(const std::string& path, std::string_view content) {
-  std::ofstream stream(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+  std::ofstream stream(path_of(path), std::ios::binary | std::ios::trunc);
   if (!stream.is_open()) {
     return hw::Error::make(hw::ErrorCode::IoFailure, "the output file could not be opened").with("path", path);
   }
@@ -1387,7 +1406,8 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
 /// receipt. An object that already has live authority in this session needs
 /// nothing, and then nothing is printed.
 [[nodiscard]] hw::Result<void> attest_for_session(hw::Runtime& runtime, const hw::ObjectKey& key,
-                                                  const hw::Provenance& provenance, Output& out) {
+                                                  const hw::Provenance& provenance, Output& out,
+                                                  std::string_view role = {}) {
   const hw::Result<hw::ObjectView> view = runtime.inspect(key);
   if (!view.has_value()) {
     return view.error();
@@ -1398,9 +1418,11 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
   // The attestation is a fact about this session, so its plan identity carries
   // the epoch this session holds. Two sessions attesting the same object under
   // the same plan are two distinct facts, and a retry in a later session cannot
-  // collide with the attestation the earlier session recorded.
+  // collide with the attestation the earlier session recorded. A command that
+  // attests two objects names the role of the second one for the same reason.
   const hw::Result<hw::PlanId> plan = hw::PlanId::parse(
-      provenance.plan.value() + "-attest-e" + std::to_string(runtime.registry().control_epoch().value()));
+      provenance.plan.value() + "-attest-e" + std::to_string(runtime.registry().control_epoch().value()) +
+      std::string(role));
   if (!plan.has_value()) {
     return plan.error();
   }
@@ -1425,6 +1447,54 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
   return hw::ok();
 }
 
+/// What one object looked like when an earlier commit was planned.
+struct EarlierView {
+  hw::Revision revision;
+  hw::LifecycleGeneration lifecycle_generation;
+  hw::LifecycleState state = hw::LifecycleState::Ordered;
+};
+
+/// Recognises a command line that was already applied.
+///
+/// The expectations a caller left out are read from the store, and the run that
+/// applied the request has moved them on. A retry of the same command line
+/// therefore has to bind what that run bound, or a lost response could never be
+/// replayed. The record keeps the digest of its request but not the epoch, so
+/// the epoch is found again through the digest, newest first. Nothing is bound
+/// when no candidate has the recorded digest: the runtime then reports the
+/// conflict.
+template <class Request, class Bind>
+[[nodiscard]] bool bind_earlier_run(const hw::Runtime& runtime, const hw::ObjectKey& key, Request& request, Bind bind) {
+  const hw::AppliedPlan* applied = runtime.registry().find_plan(request.plan, request.attempt);
+  const hw::HistoryLog* log = runtime.registry().history(key);
+  if (applied == nullptr || log == nullptr) {
+    return false;
+  }
+  EarlierView earlier;
+  for (const hw::HistoryEntry& entry : log->entries) {
+    if (entry.commit_sequence < applied->commit_sequence) {
+      earlier.revision = entry.revision_after;
+      earlier.lifecycle_generation = entry.lifecycle_generation;
+      earlier.state = entry.to;
+    }
+  }
+  Request candidate = request;
+  bind(candidate, earlier);
+  const bool given = request.expected_control_epoch.valid();
+  std::uint64_t epoch = given ? request.expected_control_epoch.value() : runtime.registry().control_epoch().value();
+  for (; epoch != 0; --epoch) {
+    candidate.expected_control_epoch = hw::ControlEpoch::from_value(epoch);
+    if (hw::compute_request_digest(candidate) == applied->request_digest) {
+      request = candidate;
+      return true;
+    }
+    if (given) {
+      break;
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] int command_transition(const Arguments& args, Output& out) {
   const hw::Result<TransitionPlan> plan = build_transition_plan(args);
   if (!plan.has_value()) {
@@ -1441,6 +1511,19 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
     return report_failure(out, view.error());
   }
   const hw::HardwareObject& object = view.value().object;
+  const bool state_given = plan.value().expected_state_given;
+  const bool repeated = bind_earlier_run(
+      runtime.value(), request.key, request, [state_given](hw::TransitionRequest& candidate, const EarlierView& earlier) {
+        if (!candidate.expected_revision.valid()) {
+          candidate.expected_revision = earlier.revision;
+        }
+        if (!candidate.expected_lifecycle_generation.valid()) {
+          candidate.expected_lifecycle_generation = earlier.lifecycle_generation;
+        }
+        if (!state_given) {
+          candidate.expected_state = earlier.state;
+        }
+      });
   if (!request.expected_revision.valid()) {
     request.expected_revision = object.revision;
   }
@@ -1450,14 +1533,14 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
   if (!request.expected_control_epoch.valid()) {
     request.expected_control_epoch = runtime.value().registry().control_epoch();
   }
-  if (!plan.value().expected_state_given) {
+  if (!state_given && !repeated) {
     request.expected_state = object.state;
   }
   out.text("binding", binding_text(request.expected_revision, request.expected_lifecycle_generation,
                                    request.expected_control_epoch));
   out.text("expected_state", hw::to_string(request.expected_state));
 
-  if (has_option(args, "--attest")) {
+  if (has_option(args, "--attest") && !repeated) {
     const hw::Result<void> attested = attest_for_session(runtime.value(), request.key, request.provenance, out);
     if (!attested.has_value()) {
       return report_failure(out, attested.error());
@@ -1488,6 +1571,15 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
     return report_failure(out, view.error());
   }
   const hw::HardwareObject& object = view.value().object;
+  const bool repeated = bind_earlier_run(
+      runtime.value(), gate.key, gate, [](hw::EligibilityGateRequest& candidate, const EarlierView& earlier) {
+        if (!candidate.expected_revision.valid()) {
+          candidate.expected_revision = earlier.revision;
+        }
+        if (!candidate.expected_lifecycle_generation.valid()) {
+          candidate.expected_lifecycle_generation = earlier.lifecycle_generation;
+        }
+      });
   if (!gate.expected_revision.valid()) {
     gate.expected_revision = object.revision;
   }
@@ -1500,7 +1592,7 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
   out.text("binding", binding_text(gate.expected_revision, gate.expected_lifecycle_generation,
                                    gate.expected_control_epoch));
 
-  if (has_option(args, "--attest")) {
+  if (has_option(args, "--attest") && !repeated) {
     const hw::Result<void> attested = attest_for_session(runtime.value(), gate.key, gate.provenance, out);
     if (!attested.has_value()) {
       return report_failure(out, attested.error());
@@ -1590,6 +1682,16 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
     return report_failure(out, view.error());
   }
   const hw::HardwareObject& object = view.value().object;
+  const bool repeated =
+      bind_earlier_run(runtime.value(), replacement.predecessor, replacement,
+                       [](hw::ReplacementRequest& candidate, const EarlierView& earlier) {
+                         if (!candidate.expected_revision.valid()) {
+                           candidate.expected_revision = earlier.revision;
+                         }
+                         if (!candidate.expected_lifecycle_generation.valid()) {
+                           candidate.expected_lifecycle_generation = earlier.lifecycle_generation;
+                         }
+                       });
   if (!replacement.expected_revision.valid()) {
     replacement.expected_revision = object.revision;
   }
@@ -1602,7 +1704,7 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
   out.text("binding", binding_text(replacement.expected_revision, replacement.expected_lifecycle_generation,
                                    replacement.expected_control_epoch));
 
-  if (has_option(args, "--attest")) {
+  if (has_option(args, "--attest") && !repeated) {
     // A replacement link mutates both objects, so both need live authority.
     const hw::Result<void> predecessor =
         attest_for_session(runtime.value(), replacement.predecessor, replacement.provenance, out);
@@ -1610,7 +1712,7 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
       return report_failure(out, predecessor.error());
     }
     const hw::Result<void> successor =
-        attest_for_session(runtime.value(), replacement.successor, replacement.provenance, out);
+        attest_for_session(runtime.value(), replacement.successor, replacement.provenance, out, "-successor");
     if (!successor.has_value()) {
       return report_failure(out, successor.error());
     }
@@ -1936,6 +2038,13 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
     return report_failure(out, runtime.error());
   }
   const hw::Snapshot snapshot = runtime.value().snapshot(options);
+  if (snapshot.header.event_count != snapshot.header.commit_sequence.value() && runtime.value().store() != nullptr) {
+    // A snapshot cannot say why it carries no log; the store can.
+    const hw::Result<std::vector<hw::JournalRecord>> log = runtime.value().store()->read_records();
+    if (!log.has_value()) {
+      return report_failure(out, log.error());
+    }
+  }
   const hw::Result<std::string> document = hw::to_json(snapshot, options);
   if (!document.has_value()) {
     return report_failure(out, document.error());
@@ -2028,8 +2137,9 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
       "                  lifts the fence. The attestation uses --authority (which must\n"
       "                  then also list recovery) and --evidence (which must then also\n"
       "                  carry a recovery_attestation reference), is recorded durably\n"
-      "                  under the plan id <plan>-attest, and prints attest.* receipt\n"
-      "                  lines. An object that already holds live authority in this\n"
+      "                  under the plan id <plan>-attest-e<epoch>, with -successor\n"
+      "                  behind it for the successor of a link, and prints attest.*\n"
+      "                  receipt lines. An object that already holds live authority in this\n"
       "                  session is left alone.\n"
       "  --help, -h      print this contract and exit 0\n"
       "  --version, -V   print the version and exit 0\n"
@@ -2060,7 +2170,10 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
       "  as \"binding: revision=<n> lifecycle_generation=<n> epoch=<n>\" (\"binding:\n"
       "  none\" when the request carries no expectation) and then the full receipt.\n"
       "  A supplied expectation that no longer matches is a rejection, never a\n"
-      "  repair.\n"
+      "  repair. A transition, gate or link-replacement whose plan and attempt were\n"
+      "  already applied binds what that run bound: the same command line again\n"
+      "  prints the receipt that was issued the first time, with\n"
+      "  idempotent_replay, and records nothing.\n"
       "\n"
       "spellings:\n"
       "  an object key is written \"asset@generation\"; a lifecycle state is written\n"
@@ -2235,6 +2348,29 @@ void add_report_lines(Output& out, std::string_view name, std::string_view repor
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+  // Every text of the library is UTF-8. The narrow arguments of a Windows process
+  // are in the active code page, so the command line is read again in its own
+  // encoding.
+  std::vector<std::string> texts;
+  std::vector<char*> pointers;
+  int count = 0;
+  if (wchar_t** const wide = CommandLineToArgvW(GetCommandLineW(), &count)) {
+    for (int index = 0; index < count; ++index) {
+      const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, nullptr, 0, nullptr, nullptr);
+      std::string text(static_cast<std::size_t>(bytes > 0 ? bytes : 1), ' ');
+      WideCharToMultiByte(CP_UTF8, 0, wide[index], -1, text.data(), bytes, nullptr, nullptr);
+      text.pop_back();
+      texts.push_back(std::move(text));
+    }
+    LocalFree(wide);
+    for (std::string& text : texts) {
+      pointers.push_back(text.data());
+    }
+    argc = count;
+    argv = pointers.data();
+  }
+#endif
   const hw::Result<Arguments> parsed = parse_arguments(argc, argv);
   if (!parsed.has_value()) {
     const int code = print_usage_failure(parsed.error());

@@ -183,7 +183,7 @@ class Parser {
     if (!at_end()) {
       return malformed("unexpected trailing content after the top level value", pos_);
     }
-    return std::move(value);
+    return value;
   }
 
  private:

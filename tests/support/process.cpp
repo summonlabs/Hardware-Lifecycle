@@ -100,7 +100,7 @@ bool ChildProcess::start(const std::string& executable, const std::vector<std::s
     return false;
   }
 
-  STARTUPINFOA startup{};
+  STARTUPINFOW startup{};
   startup.cb = sizeof(startup);
   startup.dwFlags = STARTF_USESTDHANDLES;
   startup.hStdOutput = write_end;
@@ -116,8 +116,13 @@ bool ChildProcess::start(const std::string& executable, const std::vector<std::s
   mutable_command_line.push_back('\0');
 
   PROCESS_INFORMATION information{};
-  const BOOL created = CreateProcessA(nullptr, mutable_command_line.data(), nullptr, nullptr, TRUE, 0, nullptr,
-                                      nullptr, &startup, &information);
+  // The arguments are UTF-8, so the command line is handed over in UTF-16.
+  const std::string narrow(mutable_command_line.data());
+  const int units = MultiByteToWideChar(CP_UTF8, 0, narrow.c_str(), -1, nullptr, 0);
+  std::vector<wchar_t> wide(static_cast<std::size_t>(units > 0 ? units : 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, narrow.c_str(), -1, wide.data(), units);
+  const BOOL created =
+      CreateProcessW(nullptr, wide.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &information);
   CloseHandle(write_end);
   if (created == FALSE) {
     const DWORD code = GetLastError();

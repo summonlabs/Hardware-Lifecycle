@@ -105,6 +105,7 @@ const std::string& cli_path() { return g_cli; }
 
 int run_all(int argc, char** argv) {
   std::string filter;
+  std::string only_case;
   bool list_only = false;
   for (int index = 1; index < argc; ++index) {
     const std::string argument = argv[index];
@@ -112,6 +113,8 @@ int run_all(int argc, char** argv) {
       list_only = true;
     } else if (argument == "--filter" && index + 1 < argc) {
       filter = argv[++index];
+    } else if (argument == "--case" && index + 1 < argc) {
+      only_case = argv[++index];
     } else if (argument == "--lock-child" && index + 1 < argc) {
       g_lock_child = argv[++index];
     } else if (argument == "--crash-child" && index + 1 < argc) {
@@ -140,7 +143,8 @@ int run_all(int argc, char** argv) {
   std::size_t failed = 0;
   for (const TestCase& test_case : cases) {
     const std::string full = test_case.suite + "." + test_case.name;
-    if (!filter.empty() && full.find(filter) == std::string::npos) {
+    if ((!filter.empty() && full.find(filter) == std::string::npos) ||
+        (!only_case.empty() && test_case.name != only_case)) {
       continue;
     }
     ++executed;
